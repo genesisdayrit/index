@@ -1,4 +1,4 @@
-import { pgTable, pgEnum, text, timestamp, boolean, json, jsonb, integer, uniqueIndex, index, doublePrecision, numeric, primaryKey } from 'drizzle-orm/pg-core';
+import { pgTable, pgEnum, text, timestamp, boolean, json, jsonb, integer, uniqueIndex, index, doublePrecision, numeric, primaryKey, check, unique } from 'drizzle-orm/pg-core';
 import { vector } from 'drizzle-orm/pg-core';
 import { relations } from 'drizzle-orm/relations';
 import { sql } from 'drizzle-orm/sql';
@@ -854,5 +854,115 @@ export const questionGroupMembers = pgTable('question_group_members', {
 
 export type QuestionGroup = typeof questionGroups.$inferSelect;
 export type QuestionGroupMember = typeof questionGroupMembers.$inferSelect;
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Outbound user webhooks
+// ═══════════════════════════════════════════════════════════════════════════════
+
+export type WebhookEndpointStatus = 'active' | 'paused' | 'disabled';
+export type WebhookDeliveryStatus = 'pending' | 'succeeded' | 'failed' | 'exhausted';
+
+/**
+ * A callback a user owns. `event_types` is the explicit list this endpoint
+ * receives (patterns such as `intent.*` are allowed; there is no `*` default).
+ * `secret_encrypted` is the current signing secret; `previous_secret_encrypted`
+ * stays valid until `previous_secret_expires_at` so rotation does not drop
+ * in-flight deliveries. Retired with `deleted_at`, not a hard delete.
+ */
+export const webhookEndpoints = pgTable('webhook_endpoints', {
+  id: text('id').primaryKey().$defaultFn(() => `we_${crypto.randomUUID()}`),
+  userId: text('user_id').notNull().references(() => users.id),
+  createdBy: text('created_by').notNull().references(() => users.id),
+  url: text('url').notNull(),
+  description: text('description'),
+  eventTypes: text('event_types').array().notNull(),
+  secretEncrypted: text('secret_encrypted'),
+  previousSecretEncrypted: text('previous_secret_encrypted'),
+  previousSecretExpiresAt: timestamp('previous_secret_expires_at', { withTimezone: true }),
+  status: text('status').$type<WebhookEndpointStatus>().notNull().default('active'),
+  disabledReason: text('disabled_reason'),
+  consecutiveFailures: integer('consecutive_failures').notNull().default(0),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }),
+}, (table) => [
+  index('webhook_endpoints_user_id_idx').on(table.userId),
+  check('webhook_endpoints_id_check', sql`${table.id} like 'we_%'`),
+  check('webhook_endpoints_url_check', sql`char_length(btrim(${table.url})) > 0`),
+  check('webhook_endpoints_event_types_check', sql`cardinality(${table.eventTypes}) >= 1`),
+  check('webhook_endpoints_status_check', sql`${table.status} in ('active', 'paused', 'disabled')`),
+  check('webhook_endpoints_consecutive_failures_check', sql`${table.consecutiveFailures} >= 0`),
+]);
+
+/**
+ * One domain event, stored once and fanned out to matching endpoints.
+ * `id` is the Standard Webhooks `webhook-id` header (`evt_…`).
+ * `source_key` is the producer idempotency key (for example a Redis stream
+ * entry id); unique so retries do not insert the same event twice.
+ */
+export const webhookEvents = pgTable('webhook_events', {
+  id: text('id').primaryKey().$defaultFn(() => `evt_${crypto.randomUUID()}`),
+  userId: text('user_id').notNull().references(() => users.id),
+  type: text('type').notNull(),
+  payload: jsonb('payload').$type<Record<string, unknown>>(),
+  sourceKey: text('source_key').notNull(),
+  occurredAt: timestamp('occurred_at', { withTimezone: true }).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  uniqueIndex('webhook_events_source_key_unique').on(table.sourceKey),
+  index('webhook_events_user_id_created_at_idx').on(table.userId, table.createdAt),
+  check('webhook_events_id_check', sql`${table.id} like 'evt_%'`),
+]);
+
+/**
+ * Delivery of one event to one endpoint. Unique on `(event_id, endpoint_id)`
+ * so an event is never queued twice for the same callback.
+ */
+export const webhookDeliveries = pgTable('webhook_deliveries', {
+  id: text('id').primaryKey().$defaultFn(() => `whd_${crypto.randomUUID()}`),
+  eventId: text('event_id').notNull().references(() => webhookEvents.id),
+  endpointId: text('endpoint_id').notNull().references(() => webhookEndpoints.id),
+  status: text('status').$type<WebhookDeliveryStatus>().notNull().default('pending'),
+  attemptCount: integer('attempt_count').notNull().default(0),
+  nextAttemptAt: timestamp('next_attempt_at', { withTimezone: true }),
+  lastAttemptAt: timestamp('last_attempt_at', { withTimezone: true }),
+  lastResponseStatus: integer('last_response_status'),
+  lastError: text('last_error'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  unique('webhook_deliveries_event_id_endpoint_id_unique').on(table.eventId, table.endpointId),
+  index('webhook_deliveries_status_next_attempt_at_idx').on(table.status, table.nextAttemptAt),
+  index('webhook_deliveries_endpoint_id_created_at_idx').on(table.endpointId, table.createdAt),
+  check('webhook_deliveries_id_check', sql`${table.id} like 'whd_%'`),
+  check('webhook_deliveries_status_check', sql`${table.status} in ('pending', 'succeeded', 'failed', 'exhausted')`),
+  check('webhook_deliveries_attempt_count_check', sql`${table.attemptCount} >= 0`),
+]);
+
+/**
+ * One HTTP attempt for a delivery. This is the delivery log; the parent row
+ * holds only the latest status. Unique on `(delivery_id, attempt_number)`.
+ */
+export const webhookDeliveryAttempts = pgTable('webhook_delivery_attempts', {
+  id: text('id').primaryKey().$defaultFn(() => crypto.randomUUID()),
+  deliveryId: text('delivery_id').notNull().references(() => webhookDeliveries.id),
+  attemptNumber: integer('attempt_number').notNull(),
+  responseStatus: integer('response_status'),
+  responseBodySnippet: text('response_body_snippet'),
+  error: text('error'),
+  durationMs: integer('duration_ms'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  unique('webhook_delivery_attempts_delivery_id_attempt_number_unique').on(table.deliveryId, table.attemptNumber),
+]);
+
+export type WebhookEndpoint = typeof webhookEndpoints.$inferSelect;
+export type NewWebhookEndpoint = typeof webhookEndpoints.$inferInsert;
+export type WebhookEvent = typeof webhookEvents.$inferSelect;
+export type NewWebhookEvent = typeof webhookEvents.$inferInsert;
+export type WebhookDelivery = typeof webhookDeliveries.$inferSelect;
+export type NewWebhookDelivery = typeof webhookDeliveries.$inferInsert;
+export type WebhookDeliveryAttempt = typeof webhookDeliveryAttempts.$inferSelect;
+export type NewWebhookDeliveryAttempt = typeof webhookDeliveryAttempts.$inferInsert;
 
 export * from './conversation.schema';
